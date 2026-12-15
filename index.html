@@ -564,7 +564,8 @@ main,.collection{min-width:0}
 <div class="toast" id="toast" role="status" hidden>
 </div>
 <div id="col-filter-popover" class="col-filter-popover" role="listbox" hidden></div>
-<!-- 第三方 Supabase SDK（ReadingSupabase）保留於原始 index.html -->
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+<script>window.ReadingSupabase = window.supabase;</script>
 <script>
 // 公開設定：只填 Project URL 與 Publishable key / anon public key。
 // 絕對不能填 service_role / secret key、Google Client Secret 或資料庫密碼。
@@ -987,8 +988,10 @@ function historyMessage(text,error=false){$('history-message').textContent=text;
 function parseHistoryCsv(text,delimiter=','){
  const rows=[];let row=[],field='',quoted=false;
  for(let i=0;i<text.length;i++){const ch=text[i];if(ch==='"'){if(quoted&&text[i+1]==='"'){field+='"';i++}else if(quoted||!field)quoted=!quoted;else field+=ch}
- else if(ch===delimiter&&!quoted){row.push(field);field=''}else if((ch===''||ch==='
-')&&!quoted){if(ch===''&&text[i+1]==='
+ else if(ch===delimiter&&!quoted){row.push(field);field=''}else if((ch==='
+'||ch==='
+')&&!quoted){if(ch==='
+'&&text[i+1]==='
 ')i++;row.push(field);if(row.some(x=>x.trim()))rows.push(row);row=[];field=''}else field+=ch;
  if(rows.length>10000)throw Error('單次最多讀取 10,000 筆，請分批選擇檔案。')}
  if(quoted)throw Error('CSV 的引號未完整結束，請確認檔案沒有被截斷。');row.push(field);if(row.some(x=>x.trim()))rows.push(row);return rows;
