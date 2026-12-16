@@ -158,7 +158,7 @@ main,.collection{min-width:0}
 .col-filter-option span.count{font-size:11px;color:var(--muted)}
 .col-filter-option.active span.count{color:var(--green)}
 </style>
-</head>
+<style>#shelf-dialog [hidden]{display:none!important}#shelf-save-note{line-height:1.8;overflow-wrap:anywhere}#shelf-save-note.is-error{color:#a13d24}.shelf-actions{gap:8px}@media(max-width:600px){.shelf-actions .btn{flex:1 1 45%}}</style></head>
 <body>
 <div class="layout">
 <aside>
@@ -311,7 +311,7 @@ main,.collection{min-width:0}
 </section>
 <footer>
 <span>✧ 每一個故事，都是送給孩子的小禮物。</span>
-<span>書單隨帳戶儲存 · 好友可查看，僅本人可編輯 · 2026.12.15.1</span>
+<span>書單隨帳戶儲存 · 好友可查看，僅本人可編輯 · 2026.12.16.1</span>
 </footer>
 </main>
 </div>
@@ -442,9 +442,12 @@ main,.collection{min-width:0}
 <button type="button" id="shelf-reload-branches" hidden>重新取得分館</button>
 <div class="shelf-actions">
 <button type="button" id="shelf-start" class="btn" disabled>查詢本館在架書</button>
-<button type="button" id="shelf-cancel" class="btn ghost" hidden>取消查詢</button>
+<button type="button" id="shelf-cancel" class="btn ghost" hidden>暫停查詢</button>
+<button type="button" id="shelf-retry-failed" class="btn ghost" hidden>重試失敗項目</button>
+<button type="button" id="shelf-restart" class="btn ghost" hidden>重新查詢全部</button>
 </div>
 </section>
+<p id="shelf-save-note" class="small" role="status"></p>
 <p id="shelf-message" class="typl-message" role="status" aria-live="polite">
 </p>
 <progress id="shelf-progress" max="1" value="0" aria-label="待借閱書單查詢進度" hidden>
@@ -463,7 +466,7 @@ main,.collection{min-width:0}
 <div id="shelf-results">
 </div>
 </section>
-<p class="shelf-footnote">僅查詢待借閱書籍，不會送出預約或更改書單。書在館仍須依館藏類型、外借限制及讀者資格確認；查詢結果會顯示取得時間，出發前可重新查詢。</p>
+<p class="shelf-footnote">進度依帳號、分館與語言分類儲存在此瀏覽器，保留 24 小時；清除網站資料或無痕視窗關閉後可能遺失。重新開啟須先恢復網路並登入書房。僅查詢待借閱書籍，不會送出預約或更改書單。書在館仍須依館藏類型、外借限制及讀者資格確認；查詢結果會顯示取得時間，出發前可重新查詢。</p>
 </dialog>
 <dialog id="access-dialog" aria-labelledby="access-title">
 <div class="access-heading">
@@ -1115,8 +1118,181 @@ $('history-submit').onclick=async()=>{
  finally{historySaving=false;busy=false;if(epoch===historyEpoch)historyRenderRows()}
 };
 
-// 待借閱書單：逐批查指定分館，版本不明時交由本人確認。
+// 本館查詢進度僅存於目前瀏覽器，不含登入憑證、書封或書單寫入操作。
 let shelfEpoch=0,shelfUser='',shelfAuth=0,shelfRows=[],shelfBranchId='',shelfBranches=[],shelfRunning=false,shelfLoading=false,shelfTab='found',shelfController=null,shelfBatchDelayMs=3600,shelfCanceled=false;
+let shelfScope='all',shelfHasRun=false,shelfRestored=false,shelfSavedAt='',shelfStorageWarning='',shelfInterrupted=false,shelfPauseReason='',shelfAutoResume=false,shelfAutoTimer=null;
+const SHELF_PROGRESS_PREFIX='reading-room-shelf-progress-v1:',SHELF_PROGRESS_AGE=86400000;
+const shelfPendingCount=()=>shelfRows.filter(r=>r.state==='pending'||r.state==='checking').length;
+const shelfFailedCount=()=>shelfRows.filter(r=>r.state==='error'||r.state==='unknown').length;
+const shelfOnline=()=>navigator.onLine!==false;
+function shelfProgressKey(){return SHELF_PROGRESS_PREFIX+encodeURIComponent(shelfUser)+':'+shelfBranchId+':'+shelfScope}
+function shelfText(value,max=600){return typeof value==='string'?value.slice(0,max):''}
+function shelfVersion(value){if(!value||!/^\d{1,15}$/.test(String(value.id)))return null;return {id:String(value.id),...Object.fromEntries(['title','publisher','year','edition','isbn','author'].map(k=>[k,shelfText(value[k])]))}}
+function shelfResult(value){
+ if(!value||!['pending','checking','found','confirm','none','unavailable','not_found','unknown','error'].includes(value.state))return {state:'pending',choiceId:''};
+ const result={state:value.state==='checking'?'pending':value.state,choiceId:/^\d{1,15}$/.test(String(value.choiceId||''))?String(value.choiceId):''};
+ if(typeof value.checkedAt==='string'&&!Number.isNaN(Date.parse(value.checkedAt)))result.checkedAt=value.checkedAt;
+ if(!['pending','error'].includes(result.state)&&!result.checkedAt)return {state:'pending',choiceId:result.choiceId};
+ if(value.version){const version=shelfVersion(value.version);if(version)result.version=version}
+ if(Array.isArray(value.holdings))result.holdings=value.holdings.slice(0,350).filter(h=>h&&typeof h==='object').map(h=>Object.fromEntries(['status','room','callNumber','purpose','dueDate','reservations'].map(k=>[k,shelfText(h[k])])));
+ if(Array.isArray(value.candidates))result.candidates=value.candidates.slice(0,20).map(shelfVersion).filter(Boolean);
+ result.complete=value.complete===true;result.limited=value.limited===true;
+ if(value.error)result.error=shelfText(value.error);if(value.code)result.code=shelfText(value.code,80);
+ if(result.state==='found'&&(!result.version||!(result.holdings||[]).some(h=>h.status==='書在館')))result.state='unknown';
+ return result;
+}
+function shelfSaveProgress(){
+ if(!shelfHasRun||!shelfUser||!shelfBranchId||!shelfRows.length)return;
+ const now=Date.now(),savedAt=new Date(now).toISOString();
+ const snapshot={schema:1,user:shelfUser,branchId:shelfBranchId,scope:shelfScope,savedAt,rows:shelfRows.map(r=>({id:r.id,stamp:shelfTitleStamp(r.book),...shelfResult(r)}))};
+ try{
+  // Remove only expired progress owned by this feature; preserve other site data.
+  for(let i=localStorage.length-1;i>=0;i--){const k=localStorage.key(i);if(!k?.startsWith(SHELF_PROGRESS_PREFIX))continue;try{const v=JSON.parse(localStorage.getItem(k));if(!v?.savedAt||now-Date.parse(v.savedAt)>SHELF_PROGRESS_AGE)localStorage.removeItem(k)}catch{localStorage.removeItem(k)}}
+  localStorage.setItem(shelfProgressKey(),JSON.stringify(snapshot));shelfSavedAt=savedAt;shelfStorageWarning='';
+ }catch{shelfStorageWarning='此瀏覽器無法儲存查詢進度；目前結果仍保留在視窗中，關閉或重新整理後可能無法續查。'}
+ shelfStorageStatus();
+}
+function shelfRestoreProgress(){
+ shelfHasRun=false;shelfRestored=false;shelfSavedAt='';shelfStorageWarning='';shelfInterrupted=false;shelfCanceled=false;
+ shelfRows=shelfRows.map(r=>({id:r.id,book:r.book,state:'pending',choiceId:''}));
+ if(!shelfBranchId)return false;
+ try{
+  const value=JSON.parse(localStorage.getItem(shelfProgressKey())||'null');
+  if(!value||value.schema!==1||value.user!==shelfUser||value.branchId!==shelfBranchId||value.scope!==shelfScope||!Array.isArray(value.rows))return false;
+  const age=Date.now()-Date.parse(value.savedAt);if(!Number.isFinite(age)||age<0||age>SHELF_PROGRESS_AGE){localStorage.removeItem(shelfProgressKey());return false}
+  const saved=new Map(value.rows.filter(r=>r&&typeof r.id==='string').map(r=>[r.id,r]));let matched=0;
+  for(const row of shelfRows){const record=saved.get(row.id);if(record?.stamp===shelfTitleStamp(row.book)){Object.assign(row,shelfResult(record));matched++}}
+  if(!matched)return false;
+  shelfHasRun=true;shelfRestored=true;shelfSavedAt=value.savedAt;shelfInterrupted=shelfPendingCount()>0;return true;
+ }catch{return false}
+}
+function shelfStorageStatus(){
+ $('shelf-save-note').textContent=shelfStorageWarning||(shelfSavedAt?`進度已暫存：${shelfDate(shelfSavedAt)}。${shelfRestored?'已載入上次結果，非即時館藏；各書保留原查詢時間。':'重新開啟後可續查，暫存保留 24 小時。'}`:'查詢開始後會自動暫存進度，不含書封及登入憑證。');
+ $('shelf-save-note').classList.toggle('is-error',!!shelfStorageWarning);
+}
+function shelfActive(epoch){return epoch===shelfEpoch&&$('shelf-dialog').open&&me?.id===shelfUser&&authEpoch===shelfAuth}
+function shelfStopAutomatic(){shelfAutoResume=false;clearTimeout(shelfAutoTimer);shelfAutoTimer=null}
+function closeShelfLookup(){
+ shelfStopAutomatic();shelfSaveProgress();shelfEpoch++;shelfPauseReason='close';shelfController?.abort();shelfController=null;shelfRunning=false;shelfLoading=false;shelfRows=[];
+ if($('shelf-dialog').open)$('shelf-dialog').close();
+}
+async function openShelfLookup(){
+ if(!ready||!isMine()){toast('請先切換到自己的待借閱書單。');return}
+ closeShelfLookup();shelfUser=me.id;shelfAuth=authEpoch;shelfScope=languageFilter;shelfRows=shelfPendingBooks().map(book=>({id:book.id,book:{...book},state:'pending',choiceId:''}));shelfCanceled=false;shelfTab='found';shelfBranchId='';shelfHasRun=false;shelfRestored=false;shelfSavedAt='';shelfStorageWarning='';shelfInterrupted=false;
+ $('shelf-branch-search').value='';$('shelf-results-panel').hidden=true;$('shelf-progress').hidden=true;$('shelf-scope').textContent=`本次查詢 ${shelfRows.length} 本待借閱書籍 · ${shelfScope==='all'?'全部語言':languageLabel(shelfScope)}`;
+ $('shelf-dialog').showModal();shelfRender();await loadShelfBranches();
+}
+async function loadShelfBranches(){
+ const epoch=shelfEpoch;shelfController?.abort();const controller=new AbortController();shelfController=controller;shelfLoading=true;$('shelf-reload-branches').hidden=true;shelfMessage('正在取得分館清單…');shelfControls();
+ try{
+  let cached;try{cached=JSON.parse(localStorage.getItem('reading-room-shelf-branches-v1')||'null')}catch{}
+  const local=Array.isArray(cached?.branches)&&Date.now()-cached.savedAt<86400000?cached.branches:[];
+  const data=typlBranches.length?{branches:typlBranches}:local.length?{branches:local}:await requestShelf({action:'branches'},controller.signal);
+  if(!shelfActive(epoch))return;if(!Array.isArray(data.branches))throw Error('分館資料未完整取得。');
+  shelfBranches=data.branches.filter(b=>/^\d+$/.test(String(b.id))&&typeof b.name==='string').map(b=>({id:String(b.id),name:b.name}));if(!shelfBranches.length)throw Error('分館資料未完整取得。');typlBranches=shelfBranches;
+  if(!local.length)try{localStorage.setItem('reading-room-shelf-branches-v1',JSON.stringify({savedAt:Date.now(),branches:shelfBranches}))}catch{}
+  let saved=shelfBranchId;try{saved=saved||localStorage.getItem(shelfBranchKey())||''}catch{}if(!saved){const previous=typlReadPreference();if(previous.size===1)saved=[...previous][0]}
+  shelfBranchId=shelfBranches.some(b=>b.id===saved)?saved:'';shelfRenderBranches();shelfRestoreProgress();shelfReadyMessage();shelfRender();
+ }catch(e){if(shelfActive(epoch)){shelfMessage(e.message,true);$('shelf-reload-branches').hidden=false;$('shelf-branch').innerHTML='<option value="">尚未取得分館</option>'}}
+ finally{if(shelfActive(epoch)){shelfLoading=false;shelfControls()}}
+}
+function shelfReadyMessage(){
+ if(!shelfOnline()){shelfMessage('目前沒有網路連線。已取得的結果會保留，恢復網路後可續查。');return}
+ shelfMessage(shelfRestored?`已載入暫存結果。${shelfPendingCount()?`可接續查詢剩餘 ${shelfPendingCount()} 本。`:'可重試失敗項目，或重新查詢全部。'}`:shelfRows.length?'請確認所在分館，再按「查詢本館在架書」。':'目前沒有待借閱的書籍。');
+}
+function shelfControls(){
+ const blocked=shelfRunning||shelfLoading||!shelfBranchId||!shelfRows.length||!shelfOnline(),pending=shelfPendingCount(),failed=shelfFailedCount();
+ $('shelf-start').disabled=blocked||(shelfHasRun&&!pending);$('shelf-start').textContent=!shelfHasRun?'查詢本館在架書':pending?`繼續查詢剩餘 ${pending} 本`:'本次查詢已完成';
+ $('shelf-restart').hidden=!shelfHasRun;$('shelf-restart').disabled=blocked;
+ $('shelf-retry-failed').hidden=!failed;$('shelf-retry-failed').disabled=blocked;$('shelf-retry-failed').textContent=`重試失敗／不完整的 ${failed} 本`;
+ $('shelf-cancel').hidden=!shelfRunning;$('shelf-branch').disabled=shelfRunning||shelfLoading;$('shelf-branch-search').disabled=shelfRunning||shelfLoading;
+ document.querySelectorAll('[data-shelf-version],[data-shelf-check],[data-shelf-retry]').forEach(el=>el.disabled=shelfRunning||shelfLoading||!shelfOnline());
+ shelfStorageStatus();
+}
+function shelfRender(){
+ const found=shelfRows.filter(r=>r.state==='found'),confirm=shelfRows.filter(r=>r.state==='confirm'),other=shelfRows.filter(r=>!['found','confirm'].includes(r.state)),done=shelfRows.length-shelfPendingCount();
+ $('shelf-found-count').textContent=found.length;$('shelf-confirm-count').textContent=confirm.length;$('shelf-other-count').textContent=other.length;const branch=shelfBranches.find(b=>b.id===shelfBranchId);
+ $('shelf-summary').textContent=`${branch?.name||'尚未選館'} · 已處理 ${done}／${shelfRows.length} 本 · 書在館 ${found.length} 本 · 失敗／不完整 ${shelfFailedCount()} 本${shelfInterrupted?' · 已暫停，進度保留':''}`;
+ $('shelf-progress').max=Math.max(1,shelfRows.length);$('shelf-progress').value=done;$('shelf-results-panel').hidden=!shelfHasRun;$('shelf-progress').hidden=!shelfHasRun;
+ document.querySelectorAll('[data-shelf-tab]').forEach(b=>{const active=b.dataset.shelfTab===shelfTab;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active))});const shown=shelfTab==='found'?found:shelfTab==='confirm'?confirm:other;
+ $('shelf-results').innerHTML=shown.length?shown.map(shelfCard).join(''):`<p class="shelf-empty">${shelfRunning?'查詢中，結果會逐批更新。':shelfTab==='found'?'目前沒有已確認「書在館」的結果。請查看需確認版本及其他結果。':'目前沒有這類結果。'}</p>`;
+ shelfControls();hydrateCovers();
+}
+function shelfApplyResults(data,requested){
+ if(String(data?.branch?.id)!==shelfBranchId||!Array.isArray(data?.results))throw Error('館藏回應未對應所選分館，請重新查詢。');
+ for(const item of requested){
+  const row=shelfRows.find(r=>r.id===item.id);if(!row)continue;const incoming=data.results.find(r=>r?.id===item.id),choiceId=row.choiceId;
+  const result=incoming&&['found','confirm','none','unavailable','not_found','unknown','error'].includes(incoming.state)?shelfResult({...incoming,choiceId}):{state:'error',error:'此書未完整回傳，請重新查詢。',choiceId};
+  // Replace result fields only; server data cannot replace the book snapshot or local ID.
+  for(const name of ['version','holdings','checkedAt','error','code','candidates','complete','limited'])delete row[name];
+  Object.assign(row,result);if(row.state==='pending'){row.state='error';row.error='此書回應缺少查詢時間，請重新查詢。'}
+  if(item.versionId&&row.version?.id===item.versionId)shelfSaveVersion(row,item.versionId);
+  shelfSaveProgress();
+ }
+}
+function shelfScheduleResume(){
+ clearTimeout(shelfAutoTimer);const epoch=shelfEpoch;
+ if(!shelfAutoResume||!shelfOnline()||!shelfActive(epoch)||shelfRunning||shelfLoading)return;
+ shelfAutoTimer=setTimeout(()=>{if(shelfAutoResume&&shelfOnline()&&shelfActive(epoch)&&!shelfRunning){shelfAutoResume=false;runShelfLookup(null,'resume')}},250);
+}
+function shelfPauseLookup(reason='manual'){
+ if(!shelfRunning)return;shelfPauseReason=reason;shelfInterrupted=true;shelfAutoResume=reason==='offline';if(reason!=='offline')shelfStopAutomatic();shelfController?.abort();shelfSaveProgress();
+}
+async function runShelfLookup(singleId=null,mode='resume'){
+ if(shelfRunning||shelfLoading||!shelfBranchId||!shelfRows.length||me?.id!==shelfUser||authEpoch!==shelfAuth)return;
+ if(!shelfOnline()){shelfReadyMessage();return}
+ let selected=singleId?shelfRows.filter(r=>r.id===singleId):mode==='restart'?shelfRows:mode==='failed'?shelfRows.filter(r=>['error','unknown'].includes(r.state)):shelfRows.filter(r=>['pending','checking'].includes(r.state));
+ if(!selected.length){shelfMessage('沒有需要查詢的項目；可選擇重試失敗項目或重新查詢全部。');return}
+ if(singleId&&selected[0].state==='confirm'&&!selected[0].choiceId){shelfMessage('請先選擇正確書籍版本。',true);return}
+ const tasks=selected.map(row=>{const versionId=row.state==='confirm'?row.choiceId:String(row.version?.id||shelfVersionPreference(row.book)||'');return{id:row.id,title:row.book.title,...(versionId?{versionId}:{})}});
+ shelfStopAutomatic();const epoch=shelfEpoch,controller=new AbortController();shelfController=controller;shelfRunning=true;shelfHasRun=true;shelfInterrupted=false;shelfCanceled=false;shelfPauseReason='';
+ for(const row of selected){row.state='pending';for(const name of ['holdings','checkedAt','error','code','candidates','complete','limited'])delete row[name]}
+ shelfSaveProgress();shelfMessage(mode==='failed'?'正在重試失敗或不完整的項目…':'正在分批查詢；已完成結果會自動暫存。');shelfRender();
+ try{
+  for(let i=0;i<tasks.length;i+=2){
+   if(!shelfActive(epoch))return;if(!shelfOnline())shelfPauseLookup('offline');if(controller.signal.aborted)throw new DOMException('已暫停','AbortError');
+   const batch=tasks.slice(i,i+2);for(const item of batch){const row=shelfRows.find(r=>r.id===item.id);if(row)row.state='checking'}shelfSaveProgress();shelfRender();
+   try{
+    const data=await shelfBatchCall(batch,controller.signal);if(!shelfActive(epoch))return;if(controller.signal.aborted)throw new DOMException('已暫停','AbortError');shelfApplyResults(data,batch);
+   }catch(e){
+    if(controller.signal.aborted||!shelfOnline()||e.code==='NETWORK')throw e;
+    for(const item of batch){const row=shelfRows.find(r=>r.id===item.id);if(row){row.state='error';row.error=e.message||'此書暫時無法查詢。';row.code=e.code||'';shelfSaveProgress()}}
+    if(e.status===401||e.status===403||e.status===400||e.status===429)throw e;
+   }
+   shelfRender();if(i+2<tasks.length)await shelfPause(shelfBatchDelayMs,controller.signal);
+  }
+  if(shelfActive(epoch))shelfMessage(`本次查詢完成。${shelfFailedCount()?`有 ${shelfFailedCount()} 本失敗或資料不完整，可另外重試。`:''}需確認版本的書，請選擇正確版本後再查詢。`);
+ }catch(e){
+  if(shelfActive(epoch)){
+   shelfInterrupted=true;shelfCanceled=controller.signal.aborted;
+   for(const row of shelfRows)if(row.state==='checking')row.state='pending';
+   if(shelfPauseReason==='offline'||!shelfOnline()||e.code==='NETWORK'){
+    shelfAutoResume=shelfPauseReason!=='manual';shelfMessage('網路已中斷或暫時無法連線，進度已保留。恢復連線後會接續未完成項目，也可按「繼續查詢」。');
+    // A fetch failure can happen while onLine remains true; do not immediately retry forever.
+    if(e.code==='NETWORK'&&shelfOnline())shelfAutoResume=false;
+   }else if(controller.signal.aborted){shelfStopAutomatic();shelfMessage('已暫停查詢，完成結果與未完成項目已保留，可稍後繼續。')}
+   else{shelfStopAutomatic();shelfMessage((e.message||'查詢暫時中斷。')+' 已完成的結果保留，可續查其餘項目。',true)}
+  }
+ }finally{
+  if(shelfActive(epoch)){shelfRunning=false;for(const row of shelfRows)if(row.state==='checking')row.state='pending';shelfSaveProgress();shelfRender();if(shelfAutoResume)shelfScheduleResume()}
+ }
+}
+$('shelf-open').onclick=openShelfLookup;$('shelf-close').onclick=closeShelfLookup;
+$('shelf-dialog').addEventListener('close',()=>{shelfStopAutomatic();shelfSaveProgress();shelfEpoch++;shelfPauseReason='close';shelfController?.abort();shelfRunning=false;shelfLoading=false});
+$('shelf-start').onclick=()=>runShelfLookup();$('shelf-restart').onclick=()=>runShelfLookup(null,'restart');$('shelf-retry-failed').onclick=()=>runShelfLookup(null,'failed');$('shelf-cancel').onclick=()=>shelfPauseLookup('manual');
+$('shelf-reload-branches').onclick=loadShelfBranches;$('shelf-branch-search').oninput=shelfRenderBranches;
+$('shelf-branch').onchange=e=>{
+ shelfStopAutomatic();shelfSaveProgress();shelfController?.abort();shelfBranchId=e.target.value;
+ try{if(shelfBranchId)localStorage.setItem(shelfBranchKey(),shelfBranchId);else localStorage.removeItem(shelfBranchKey())}catch{}
+ shelfRestoreProgress();shelfReadyMessage();shelfRender();
+};
+document.querySelectorAll('[data-shelf-tab]').forEach(b=>b.onclick=()=>{shelfTab=b.dataset.shelfTab;shelfRender()});
+$('shelf-results').onchange=e=>{const id=e.target.dataset.shelfVersion;if(!id)return;const row=shelfRows.find(r=>r.id===id);if(row){row.choiceId=e.target.value;shelfSaveProgress()}};
+$('shelf-results').onclick=e=>{const button=e.target.closest('button');if(!button)return;const id=button.dataset.shelfCheck||button.dataset.shelfRetry;if(id)runShelfLookup(id)};
+window.addEventListener('offline',()=>{if(!$('shelf-dialog').open)return;if(shelfRunning)shelfPauseLookup('offline');else shelfReadyMessage();shelfControls()});
+window.addEventListener('online',()=>{if(!$('shelf-dialog').open)return;if(shelfAutoResume)shelfScheduleResume();else{shelfReadyMessage();shelfControls()}});
+window.addEventListener('pagehide',()=>{if(shelfRunning)shelfPauseLookup('manual');shelfSaveProgress()});
+
 function shelfPendingBooks(){return !me||!isMine()?[]:mine().filter(b=>b.borrowed==null&&(languageFilter==='all'||(b.language||'zh')===languageFilter))}
 function updateShelfLaunch(){const visible=ready&&isMine()&&filter==='pending';$('shelf-launch').hidden=!visible;const total=shelfPendingBooks().length;$('shelf-open').disabled=!visible||total===0;$('shelf-launch-count').textContent=`查詢目前語言分類的 ${total} 本待借閱書籍`}
 function shelfMessage(text,error=false){$('shelf-message').textContent=text;$('shelf-message').classList.toggle('is-error',error)}
@@ -1125,35 +1301,22 @@ function shelfVersionKey(){return 'reading-room-shelf-versions:'+shelfUser}
 function shelfTitleStamp(book){return key(book.title)+'|'+key(book.publisher||'')}
 function shelfVersionPreference(book){try{const data=JSON.parse(localStorage.getItem(shelfVersionKey())||'{}')[book.id];return data?.stamp===shelfTitleStamp(book)&&/^\d+$/.test(data.versionId)?data.versionId:undefined}catch{return undefined}}
 function shelfSaveVersion(row,versionId){try{const data=JSON.parse(localStorage.getItem(shelfVersionKey())||'{}');if(!data||typeof data!=='object'||Array.isArray(data))return;data[row.book.id]={stamp:shelfTitleStamp(row.book),versionId};const entries=Object.entries(data).slice(-2000);localStorage.setItem(shelfVersionKey(),JSON.stringify(Object.fromEntries(entries)))}catch{}}
+
 async function requestShelf(body,signal){
  if(!cloud||!ready||me?.id!==shelfUser||authEpoch!==shelfAuth)throw Error('登入狀態已改變，請重新開啟查詢。');
- const {data,error}=await cloud.auth.getSession();if(error||!data?.session?.access_token)throw Error('登入已失效，請重新登入。');
+ const {data,error}=await cloud.auth.getSession();if(error||!data?.session?.access_token){if(error?.name==='AuthRetryableFetchError')throw Object.assign(Error('暫時無法連線確認登入狀態，請恢復網路後續查。'),{code:'NETWORK'});throw Object.assign(Error('登入已失效，請重新登入。'),{status:401})}
  if(me?.id!==shelfUser||authEpoch!==shelfAuth||!ready)throw Error('登入狀態已改變，請重新開啟查詢。');
  if(signal?.aborted)throw new DOMException('已取消','AbortError');
  const controller=new AbortController(),abort=()=>controller.abort();signal?.addEventListener('abort',abort,{once:true});const timeout=setTimeout(abort,105000);
  try{const response=await fetch(CLOUD_CONFIG.url+'/functions/v1/taoyuan-library',{method:'POST',headers:{'Content-Type':'application/json',apikey:CLOUD_CONFIG.key,Authorization:'Bearer '+data.session.access_token},body:JSON.stringify(body),signal:controller.signal});const result=await response.json().catch(()=>null);
   if(!response.ok){const message=result?.code==='INVALID_ACTION'?'請先更新 Supabase 的 taoyuan-library 查詢函式，再使用本館批次查詢。':result?.error||'無法取得館藏資料，請稍後重試。';const failure=Error(message);failure.status=response.status;failure.code=result?.code;throw failure}
   if(!result||typeof result!=='object')throw Error('館藏回應未完整取得，請稍後重試。');return result;
- }catch(e){if(controller.signal.aborted&&!signal?.aborted)throw Error('本次查詢逾時，請稍後重試；尚未確認的書不代表沒有館藏。');if(e instanceof TypeError)throw Error('無法連上館藏查詢服務，請檢查網路後重試。');throw e}finally{clearTimeout(timeout);signal?.removeEventListener('abort',abort)}
+ }catch(e){if(controller.signal.aborted&&!signal?.aborted)throw Object.assign(Error('本次查詢逾時，請稍後重試；尚未確認的書不代表沒有館藏。'),{code:'TIMEOUT'});if(e instanceof TypeError&&!signal?.aborted)throw Object.assign(Error('無法連上館藏查詢服務，請檢查網路後重試。'),{code:'NETWORK'});throw e}finally{clearTimeout(timeout);signal?.removeEventListener('abort',abort)}
 }
 function shelfPause(ms,signal){return new Promise((resolve,reject)=>{if(signal.aborted){reject(new DOMException('已取消','AbortError'));return}const abort=()=>{clearTimeout(timer);reject(new DOMException('已取消','AbortError'))};const timer=setTimeout(()=>{signal.removeEventListener('abort',abort);resolve()},ms);signal.addEventListener('abort',abort,{once:true})})}
-function shelfActive(epoch){return epoch===shelfEpoch&&$('shelf-dialog').open&&me?.id===shelfUser&&authEpoch===shelfAuth}
-function closeShelfLookup(){shelfEpoch++;shelfController?.abort();shelfController=null;shelfRunning=false;shelfLoading=false;shelfRows=[];if($('shelf-dialog').open)$('shelf-dialog').close()}
-async function openShelfLookup(){
- if(!ready||!isMine()){toast('請先切換到自己的待借閱書單。');return}
- closeShelfLookup();shelfUser=me.id;shelfAuth=authEpoch;shelfRows=shelfPendingBooks().map(book=>({id:book.id,book:{...book},state:'pending',choiceId:''}));shelfCanceled=false;shelfTab='found';shelfBranchId='';
- $('shelf-branch-search').value='';$('shelf-results-panel').hidden=true;$('shelf-progress').hidden=true;$('shelf-scope').textContent=`本次查詢 ${shelfRows.length} 本待借閱書籍 · ${languageFilter==='all'?'全部語言':languageLabel(languageFilter)}`;$('shelf-dialog').showModal();shelfRender();await loadShelfBranches();
-}
-async function loadShelfBranches(){
- const epoch=shelfEpoch;shelfController?.abort();const controller=new AbortController();shelfController=controller;shelfLoading=true;$('shelf-reload-branches').hidden=true;shelfMessage('正在取得分館清單…');shelfControls();
- try{const data=typlBranches.length?{branches:typlBranches}:await requestShelf({action:'branches'},controller.signal);if(!shelfActive(epoch))return;if(!Array.isArray(data.branches)||!data.branches.length)throw Error('分館資料未完整取得。');shelfBranches=data.branches.filter(b=>/^\d+$/.test(String(b.id))&&typeof b.name==='string').map(b=>({id:String(b.id),name:b.name}));if(!shelfBranches.length)throw Error('分館資料未完整取得。');typlBranches=shelfBranches;
-  let saved='';try{saved=localStorage.getItem(shelfBranchKey())||''}catch{}if(!saved){const previous=typlReadPreference();if(previous.size===1)saved=[...previous][0]}
-  shelfBranchId=shelfBranches.some(b=>b.id===saved)?saved:'';shelfRenderBranches();shelfMessage(shelfRows.length?'請確認所在分館，再按「查詢本館在架書」。':'目前沒有待借閱的書籍。');
- }catch(e){if(shelfActive(epoch)){shelfMessage(e.message,true);$('shelf-reload-branches').hidden=false;$('shelf-branch').innerHTML='<option value="">尚未取得分館</option>'}}
- finally{if(shelfActive(epoch)){shelfLoading=false;shelfControls()}}
-}
+
 function shelfRenderBranches(){const q=$('shelf-branch-search').value.trim().toLocaleLowerCase();$('shelf-branch').innerHTML='<option value="">請選擇所在分館</option>'+shelfBranches.filter(b=>!q||b.name.toLocaleLowerCase().includes(q)||b.id===shelfBranchId).map(b=>`<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('');$('shelf-branch').value=shelfBranchId}
-function shelfControls(){$('shelf-start').disabled=shelfRunning||shelfLoading||!shelfBranchId||!shelfRows.length;$('shelf-start').textContent=shelfRows.some(r=>r.state!=='pending')?'重新查詢本館在架書':'查詢本館在架書';$('shelf-cancel').hidden=!shelfRunning;$('shelf-branch').disabled=shelfRunning||shelfLoading;$('shelf-branch-search').disabled=shelfRunning||shelfLoading;document.querySelectorAll('[data-shelf-version],[data-shelf-check],[data-shelf-retry]').forEach(el=>el.disabled=shelfRunning||shelfLoading)}
+
 function shelfDate(value){const date=new Date(value);return Number.isNaN(date.getTime())?'時間未提供':date.toLocaleString('zh-TW',{timeZone:'Asia/Taipei',hour12:false})}
 function shelfHoldingsMarkup(holdings){return holdings.map(h=>`<div class="shelf-copy"><strong>${esc(h.status||'狀態未提供')}</strong><p>館藏位置：${esc(h.room||'未提供')}</p><p>索書號：${esc(h.callNumber||'未提供')}</p>${h.purpose?`<p>館藏類型：${esc(h.purpose)}</p>`:''}${h.dueDate?`<p>預計到期日：${esc(h.dueDate)}</p>`:''}</div>`).join('')}
 function shelfCard(row){
@@ -1165,47 +1328,14 @@ function shelfCard(row){
  else if(row.state==='not_found'){badge='查無符合書籍';body='<p class="small">題名搜尋沒有結果，不能據此判定本館沒有館藏。請確認書名或改至官方查詢。</p>'}
  else if(row.state==='unknown'){badge='資料不完整';body='<p class="small">尚未取得完整資料，無法確認本館是否有書在館。</p>'}
  else if(row.state==='error'){badge='查詢失敗';body='<p class="small">'+esc(row.error||'無法取得資料，請稍後重試。')+'</p>'}
- else {badge=row.state==='checking'?'查詢中…':'尚未查詢';body='<p class="small">'+(shelfCanceled?'本次已取消，這本書尚未完成查詢。':'正在等候查詢。')+'</p>'}
+ else {badge=row.state==='checking'?'查詢中…':'尚未查詢';body='<p class="small">'+(shelfInterrupted?'這本書尚未完成查詢，可接續處理。':'正在等候查詢。')+'</p>'}
  if(['error','unknown','not_found'].includes(row.state))body+='<button type="button" class="linkbtn" data-shelf-retry="'+esc(row.id)+'">重新查詢這本書</button>';
  const cover=row.book.cover?`<img data-cover="${esc(row.book.cover)}" alt="${esc(row.book.title)}封面" loading="lazy">`:esc(row.book.title.slice(0,1));
- return `<article class="shelf-card"><div class="shelf-card-head"><div class="shelf-mini">${cover}</div><div><h3>${esc(row.book.title)}</h3><span class="shelf-badge ${row.state==='found'?'is-found':''}">${badge}</span></div></div>${version?`<p class="small">查詢版本：${esc([version.publisher,version.edition,version.year].filter(Boolean).join(' · ')||version.title)}</p>`:''}${body}${row.checkedAt?`<p class="small">查詢時間：${esc(shelfDate(row.checkedAt))}</p>`:''}<a class="shelf-official" target="_blank" rel="noopener noreferrer" href="${version?typlOfficialUrl(version.id):'https://webpac.typl.gov.tw/search?searchField=TI&searchInput='+encodeURIComponent(row.book.title)}">桃圖詳細資料／官方查詢 ↗</a></article>`;
+ return `<article class="shelf-card"><div class="shelf-card-head"><div class="shelf-mini">${cover}</div><div><h3>${esc(row.book.title)}</h3><span class="shelf-badge ${row.state==='found'?'is-found':''}">${badge}</span></div></div>${version?`<p class="small">查詢版本：${esc([version.publisher,version.edition,version.year].filter(Boolean).join(' · ')||version.title)}</p>`:''}${body}${row.checkedAt?`<p class="small">${shelfRestored?'暫存結果 · ':''}查詢時間：${esc(shelfDate(row.checkedAt))}</p>`:''}<a class="shelf-official" target="_blank" rel="noopener noreferrer" href="${version?typlOfficialUrl(version.id):'https://webpac.typl.gov.tw/search?searchField=TI&searchInput='+encodeURIComponent(row.book.title)}">桃圖詳細資料／官方查詢 ↗</a></article>`;
 }
-function shelfRender(){
- const found=shelfRows.filter(r=>r.state==='found'),confirm=shelfRows.filter(r=>r.state==='confirm'),other=shelfRows.filter(r=>!['found','confirm'].includes(r.state)),done=shelfRows.filter(r=>!['pending','checking'].includes(r.state)).length;
- $('shelf-found-count').textContent=found.length;$('shelf-confirm-count').textContent=confirm.length;$('shelf-other-count').textContent=other.length;const branch=shelfBranches.find(b=>b.id===shelfBranchId);
- $('shelf-summary').textContent=`${branch?.name||'尚未選館'} · 已查詢 ${done}／${shelfRows.length} 本 · 確認 ${found.length} 本書在館${shelfCanceled?' · 已取消，其餘未查詢':''}`;$('shelf-progress').max=Math.max(1,shelfRows.length);$('shelf-progress').value=done;
- document.querySelectorAll('[data-shelf-tab]').forEach(b=>{const active=b.dataset.shelfTab===shelfTab;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active))});const shown=shelfTab==='found'?found:shelfTab==='confirm'?confirm:other;
- $('shelf-results').innerHTML=shown.length?shown.map(shelfCard).join(''):`<p class="shelf-empty">${shelfRunning?'查詢中，結果會逐批更新。':shelfTab==='found'?'目前沒有已確認「書在館」的結果。請查看需確認版本及其他結果。':'目前沒有這類結果。'}</p>`;
- shelfControls();hydrateCovers();
-}
+
 async function shelfBatchCall(items,signal){try{return await requestShelf({action:'shelf',branchId:shelfBranchId,books:items},signal)}catch(e){if(e.status!==429)throw e;shelfMessage('查詢次數較多，暫停約一分鐘後會自動繼續；也可以取消。');await shelfPause(61000,signal);return requestShelf({action:'shelf',branchId:shelfBranchId,books:items},signal)}}
-function shelfApplyResults(data,requested){
- if(String(data?.branch?.id)!==shelfBranchId||!Array.isArray(data?.results))throw Error('館藏回應未對應所選分館，請重新查詢。');
- for(const item of requested){const row=shelfRows.find(r=>r.id===item.id);if(!row)continue;const result=data.results.find(r=>r.id===item.id);if(!result||!['found','confirm','none','unavailable','not_found','unknown','error'].includes(result.state)){row.state='error';row.error='此書未完整回傳，請重新查詢。';continue}
-  const choiceId=row.choiceId;Object.assign(row,result,{choiceId});if(row.state==='found'&&!(row.holdings||[]).some(h=>h.status==='書在館')){row.state='unknown';row.error='未取得書在館資料。'}
-  if(item.versionId&&result.version?.id&&String(result.version.id)===item.versionId)shelfSaveVersion(row,item.versionId);
- }
-}
-async function runShelfLookup(singleId){
- if(shelfRunning||shelfLoading||!shelfBranchId||!shelfRows.length||me?.id!==shelfUser||authEpoch!==shelfAuth)return;
- const epoch=shelfEpoch,controller=new AbortController();shelfController=controller;shelfRunning=true;shelfCanceled=false;let tasks;
- if(singleId){const row=shelfRows.find(r=>r.id===singleId);if(!row){shelfRunning=false;return}const chosen=row.state==='confirm'?row.choiceId:String(row.version?.id||shelfVersionPreference(row.book)||'');if(row.state==='confirm'&&!chosen){shelfRunning=false;shelfMessage('請先選擇正確書籍版本。',true);return}tasks=[{id:row.id,title:row.book.title,...(chosen?{versionId:chosen}:{})}];row.state='checking';}
- else{tasks=shelfRows.map(row=>{const versionId=shelfVersionPreference(row.book);row.state='pending';delete row.version;delete row.holdings;delete row.checkedAt;delete row.error;return{id:row.id,title:row.book.title,...(versionId?{versionId}:{})}})}
- $('shelf-results-panel').hidden=false;$('shelf-progress').hidden=false;shelfMessage('正在分批查詢待借閱書單…');shelfRender();
- try{
-  for(let i=0;i<tasks.length;i+=2){if(!shelfActive(epoch))return;if(controller.signal.aborted)throw new DOMException('已取消','AbortError');const batch=tasks.slice(i,i+2);batch.forEach(item=>{const row=shelfRows.find(r=>r.id===item.id);if(row)row.state='checking'});shelfRender();
-   const data=await shelfBatchCall(batch,controller.signal);if(!shelfActive(epoch))return;if(controller.signal.aborted)throw new DOMException('已取消','AbortError');shelfApplyResults(data,batch);shelfRender();if(i+2<tasks.length)await shelfPause(shelfBatchDelayMs,controller.signal);
-  }
-  if(shelfActive(epoch)&&!controller.signal.aborted)shelfMessage('查詢完成。只顯示已確認書在館的書，其他狀態請切換結果分類。');
- }catch(e){if(shelfActive(epoch)){if(controller.signal.aborted){shelfCanceled=true;shelfMessage('已取消查詢，已取得的結果保留，其餘尚未查詢。')}else{shelfMessage(e.message||'查詢中斷，尚未查詢的書不代表沒有館藏。',true)}shelfRows.forEach(row=>{if(row.state==='checking')row.state='pending'})}}
- finally{if(shelfActive(epoch)){shelfRunning=false;shelfRender()}}
-}
-$('shelf-open').onclick=openShelfLookup;$('shelf-close').onclick=closeShelfLookup;$('shelf-dialog').addEventListener('close',()=>{shelfEpoch++;shelfController?.abort();shelfRunning=false});
-$('shelf-start').onclick=()=>runShelfLookup();$('shelf-cancel').onclick=()=>shelfController?.abort();$('shelf-reload-branches').onclick=loadShelfBranches;$('shelf-branch-search').oninput=shelfRenderBranches;
-$('shelf-branch').onchange=e=>{shelfController?.abort();shelfBranchId=e.target.value;try{if(shelfBranchId)localStorage.setItem(shelfBranchKey(),shelfBranchId);else localStorage.removeItem(shelfBranchKey())}catch{}shelfRows.forEach(row=>{const book=row.book;Object.keys(row).forEach(k=>delete row[k]);Object.assign(row,{id:book.id,book,state:'pending',choiceId:''})});$('shelf-results-panel').hidden=true;$('shelf-progress').hidden=true;shelfMessage('分館已切換，請重新查詢。');shelfRender()};
-document.querySelectorAll('[data-shelf-tab]').forEach(b=>b.onclick=()=>{shelfTab=b.dataset.shelfTab;shelfRender()});
-$('shelf-results').onchange=e=>{const id=e.target.dataset.shelfVersion;if(!id)return;const row=shelfRows.find(r=>r.id===id);if(row)row.choiceId=e.target.value};
-$('shelf-results').onclick=e=>{const button=e.target.closest('button');if(!button)return;const id=button.dataset.shelfCheck||button.dataset.shelfRetry;if(id)runShelfLookup(id)};
+
 </script>
 </body>
 </html>
